@@ -535,6 +535,7 @@ def goto_or_handle_step(
     ok, is_critical, nav_reason = safe_goto(page, url)
     if ok:
         detect_mts_home_gpon_version(page, url, site_label, step_no, step_name)
+        detect_beeline_internet_version(page, url, site_label)
         return
 
     reason = f"не удалось открыть {url} | {nav_reason}"
@@ -771,8 +772,16 @@ def _is_mts_home_online_root(url: str) -> bool:
     )
 
 
-def _with_mts_debug_query(url: str) -> str:
-    if not _is_mts_home_online_root(url):
+def _is_beeline_internet_root(url: str) -> bool:
+    parsed = urlsplit(url or "")
+    return (
+        (parsed.hostname or "").lower().rstrip(".") == BEELINE_INTERNET_HOST
+        and (parsed.path or "").rstrip("/") == ""
+    )
+
+
+def _with_debug_query(url: str) -> str:
+    if not (_is_mts_home_online_root(url) or _is_beeline_internet_root(url)):
         return url
     parsed = urlsplit(url)
     query = parsed.query
@@ -799,10 +808,12 @@ NAV_GOTO_TIMEOUT_MS = 20_000
 NAV_RETRIES = 3
 MTS_HOME_GPON_HOST = "mts-home-gpon.ru"
 MTS_HOME_ONLINE_HOST = "mts-home-online.ru"
+BEELINE_INTERNET_HOST = "beeline-internet.online"
 MTS_DEBUG_QUERY = "_ym_debug=1"
 MTS_ONLINE_NEW_SITE_VERSION = "wordpress_new"
 MTS_ONLINE_CLASSIC_SITE_VERSION = "wordpress_old"
 MTS_YANDEX_EVENTS_STORAGE_KEY = "landing-yandex-events:v1"
+BEELINE_NEXT_SITE_VERSION = "next"
 SUBMIT_CONFIRM_TIMEOUT_MS = 25_000
 RETRY_SUBMIT_CONFIRM_TIMEOUT_MS = 8_000
 FIREFOX_RETRY_SUBMIT_CONFIRM_TIMEOUT_MS = 12_000
@@ -1508,7 +1519,7 @@ def safe_goto(
 
     for attempt in range(1, retries + 1):
         try:
-            navigation_url = _with_mts_debug_query(url)
+            navigation_url = _with_debug_query(url)
             response = page.goto(
                 navigation_url,
                 wait_until="domcontentloaded",
@@ -1631,6 +1642,44 @@ def detect_mts_home_gpon_version(
         reason = "не удалось подтвердить автоматически определённый регион"
         send_step_alert(site_label, step_no, step_name, reason, page)
         pytest.fail(f"[{site_label}] Шаг {step_no}: {step_name} | {reason}")
+
+
+def detect_beeline_internet_version(page: "Page", url: str, site_label: str) -> None:
+    """Skip Beeline Next until its test ids are available."""
+    if not _is_beeline_internet_root(url):
+        return
+
+    version = str(getattr(page, "_mts_console_site_version", "") or "").strip().lower()
+    if version == BEELINE_NEXT_SITE_VERSION:
+        reason = "site_version=Next; test ids for Beeline Next are not available"
+        print(f"  [VERSION] Beeline Next: {reason}; site skipped")
+        pytest.skip(f"[{site_label}] {reason}")
+
+    if version:
+        print(f"  [VERSION] Beeline site_version={version}: продолжаем WordPress")
+        return
+
+    try:
+        next_marker_present = bool(page.evaluate(
+            "key => window.localStorage.getItem(key) !== null",
+            MTS_YANDEX_EVENTS_STORAGE_KEY,
+        ))
+    except Exception as exc:
+        print(
+            "  [VERSION] Beeline site_version не найден в console, "
+            f"localStorage недоступен ({exc}); продолжаем текущий сценарий"
+        )
+        return
+
+    if next_marker_present:
+        reason = f"найден localStorage {MTS_YANDEX_EVENTS_STORAGE_KEY}; версия Next"
+        print(f"  [VERSION] Beeline Next: {reason}; site skipped")
+        pytest.skip(f"[{site_label}] {reason}")
+
+    print(
+        f"  [VERSION] Beeline site_version не найден; "
+        f"{MTS_YANDEX_EVENTS_STORAGE_KEY} отсутствует: продолжаем WordPress"
+    )
 
 
 def _is_success_url(url: str) -> bool:
