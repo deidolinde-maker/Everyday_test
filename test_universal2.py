@@ -398,6 +398,12 @@ def send_telegram_alert(text: str, alert_type: str = "tech") -> bool:
     """Отправляет сообщение в Telegram и логирует результат отправки."""
     token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
     chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+    if alert_type == "summary":
+        qa_bot_username = os.getenv("QA_ASSISTANT_BOT_USERNAME", "Vlados_DudeQA_bot").strip().lstrip("@")
+        valid_username = 5 <= len(qa_bot_username) <= 32 and qa_bot_username.isascii() and qa_bot_username.replace("_", "").isalnum()
+        mention = f"/qa_alert@{qa_bot_username}"
+        if valid_username and mention.casefold() not in text.casefold():
+            text = f"{text.rstrip()}\n\n{mention}"
     proxy_url = (os.getenv("TELEGRAM_PROXY_URL") or "").strip()
     proxy_auth_secret = (os.getenv("TELEGRAM_PROXY_AUTH_SECRET") or "").strip()
     proxy_creds = (os.getenv("TELEGRAM_PROXY_CREDS") or "").strip()
