@@ -28,6 +28,7 @@ from urllib.parse import quote, urlsplit, urlunsplit
 from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
 from site_configs import select_site_configs
+import online_beeline
 
 try:
     # Avoid UnicodeEncodeError on Windows consoles with cp1251.
@@ -743,6 +744,8 @@ MTS_NEXT_ADDRESS_FORM_TYPES = {
 
 
 def form_config_for_page(page: Page | None, form_type: str) -> dict:
+    if form_type == "connection" and getattr(page, "_online_beeline_next", False) is True:
+        return dict(online_beeline.CONNECTION)
     if form_type == MTS_NEXT_FORM_TYPE:
         return dict(MTS_NEXT_CHECKADDRESS_CONFIG)
     if form_type == MTS_ONLINE_FORM_TYPE:
@@ -823,6 +826,8 @@ CITY_LOADSTATE_TIMEOUT_MS = 7_000
 HOUSE_ENABLE_TIMEOUT_MS = 7_000
 FIREFOX_HOUSE_ENABLE_TIMEOUT_MS = 5_000
 # Единый согласованный тестовый номер.
+STREET_TEST_VALUE = "Ленина"
+HOUSE_TEST_VALUE = "1"
 PHONE_TEST_VALUE = "1111111111"
 PHONE_RETRY_VALUE = "1111111111"
 PHONE_INPUT_DELAY_MS = 50
@@ -1857,6 +1862,12 @@ def detect_visible_region_popup(page: Page) -> str | None:
         except Exception:
             pass
 
+    if getattr(page, "_online_beeline_next", False) is True:
+        # "Москве — выбрать город" is a permanent opener in the headings.
+        # Only its visible region dialog should block the return check.
+        picker = page.get_by_role("dialog", name="Выбор региона", exact=True)
+        return "Выбор региона" if picker.is_visible() else None
+
     # На новой MTS-версии кнопка «Выбрать город» может быть обычной
     # кнопкой внутри address-form. Для MTS считаем региональным popup только
     # явные region-селекторы выше, а не текстовый fallback.
@@ -1951,6 +1962,10 @@ def verify_thanks_close_and_return(
         if not confirm_mts_city_if_present(page):
             return False, "не удалось подтвердить автоматически определённый регион после Thanks"
 
+        if getattr(page, "_online_beeline_next", False) is True:
+            if online_beeline.version(page) != "Next":
+                return False, "После Thanks сменилась версия сайта"
+            online_beeline.ready(page)
         region_sel = detect_visible_region_popup(page)
         if region_sel:
             return False, f"после возврата виден region-popup ({region_sel})"
@@ -2404,7 +2419,7 @@ def fill_form(page: Page, container, form_type: str,
             street_local.fill("")
         except Exception:
             pass
-        street_local.fill("\u041b\u0435\u043d\u0438\u043d\u0430")
+        street_local.fill(STREET_TEST_VALUE)
 
         if no_suggest:
             print("  [FORM] Address entered (no suggestion)")
@@ -2510,7 +2525,7 @@ def fill_form(page: Page, container, form_type: str,
                         house.scroll_into_view_if_needed()
                         house.click(force=True)
                         print("  [FORM 8/8] Вводим дом: 1")
-                        house.fill("1")
+                        house.fill(HOUSE_TEST_VALUE)
                         print("  [FORM] House entered, waiting suggestion...")
                         suggest_timeout = browser_timeout(
                             page, SUGGEST_TIMEOUT_MS, FIREFOX_SUGGEST_TIMEOUT_MS
@@ -2603,6 +2618,12 @@ def submit_with_confirmation(
     last_submit = find_submit(container, form_type, page)
     if last_submit is None:
         return False
+
+    if urlsplit(page.url).netloc == "online-beeline.ru":
+        # A delayed redirect is not a reason to submit the same request twice.
+        last_submit.click(timeout=10000)
+        expect(page).to_have_url(online_beeline.THANKS, timeout=timeout_ms)
+        return True
 
     cf7_seen_statuses: list[str] = []
 
@@ -4004,6 +4025,49 @@ def run_city_scenario(page: Page, base_url: str, city_name: str) -> tuple[str | 
 
     print(f"  [CITY] ✅ {city_base_url}")
     return city_base_url, city_base_url + "/business"
+
+
+def _run_online_beeline_next(page, cfg, service_mode, deadline):
+    city = cfg["city_name"]
+    root = cfg["base_url"]
+    # Next applies the selected city in place. Run the popup cycle once.
+    with allure.step(f"Next — выбор города {city}"):
+        online_beeline.choose_city(page, city)
+    entries = online_beeline.entries(page, POPUP_MAX_BUTTONS_PER_TEXT)
+    for entry in entries:
+        if deadline and time.monotonic() >= deadline:
+            raise AssertionError("Next: истёк лимит времени до проверки всех точек входа")
+        title = entry["title"] or "Баннер"
+        with allure.step(f"Next — подключение через {title}"):
+            form = online_beeline.open_entry(page, entry, city)
+            values = resolve_service_values_for_mode(
+                "connection", [] if entry["card"] else ["В квартиру"], service_mode
+            )
+            if not values:
+                online_beeline.close(page)
+                continue
+            delay = browser_timeout(page, PHONE_INPUT_DELAY_MS, FIREFOX_PHONE_INPUT_DELAY_MS)
+            online_beeline.fill(form, STREET_TEST_VALUE, HOUSE_TEST_VALUE, PHONE_TEST_VALUE, delay)
+            if not REALLY_SUBMIT:
+                online_beeline.close(page)
+                continue
+            record = _build_submitted_lead_record(
+                page, form, "connection", base_url=root, scenario_name=f"popup — {title}",
+                service_value=values[0], provider_name=cfg.get("_provider"),
+            )
+            if not submit_with_confirmation(page, form, "connection", attempts=1):
+                raise AssertionError(f"Не подтверждена отправка через {title}")
+            _append_submitted_lead_record(record)
+            expect(page.locator("a:has-text('На главную'), button:has-text('На главную')").first).to_be_visible(
+                timeout=15000)
+            ok, reason = verify_thanks_close_and_return(page, root)
+            assert ok, reason
+
+    if cfg.get("has_business") and service_mode != SERVICE_MODE_VARIANTS:
+        with allure.step("Next — переход в раздел для бизнеса без отправки"):
+            online_beeline.business(page, city)
+
+
 def run_site_scenario(page: Page, cfg: dict):
     """
     Полный сценарий для сайта:
@@ -4186,6 +4250,18 @@ def run_site_scenario(page: Page, cfg: dict):
             return
         print(f"\n{sep}\n[{site_label}] Шаг 2: попапы главной\n{sep}")
         goto_or_handle_step(page, base_url, site_label, "2", "попапы главной")
+        if base_url == online_beeline.ROOT:
+            version = online_beeline.version(page)
+            page._online_beeline_next = version == "Next"
+            allure.dynamic.parameter("site_variant", version)
+            print(f"  [online-beeline.ru] {version}")
+            if page._online_beeline_next:
+                try:
+                    _run_online_beeline_next(page, cfg, service_mode, site_deadline_monotonic)
+                except Exception as exc:
+                    send_step_alert(site_label, "2", "Next", str(exc)[:450], page)
+                    raise
+                return
         close_overlays(page)
         try:
             s, f, first_fail = process_all_popups(
